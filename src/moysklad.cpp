@@ -29,7 +29,8 @@ const char kConfigKey[] = "moysklad_config";
 const char kStoresKey[] = "moysklad_stores";
 constexpr int kTimeoutMs = 60 * 1000;
 constexpr int kPageSize = 1000;
-constexpr int kMaxPages = 500;          // 500 000 товаров - заведомо больше любого склада
+constexpr int kStockPageSize = 100;     // В каждой строке отчёта повторяются сведения обо всех складах.
+constexpr int kMaxPositions = 500000;
 constexpr int kRetries = 4;             // при 429 («слишком много запросов») ждём и повторяем
 constexpr qint64 kMaxQty = 100'000'000; // как в инвентаризации
 
@@ -171,6 +172,7 @@ void cacheStores(const QList<Store> &stores)
 
 struct Api::Reply {
     int status = 0;
+    bool decodeFailed = false;
     QJsonDocument json;
     QString error;
 };
@@ -217,6 +219,7 @@ Api::Reply Api::get(const QString &path, const QUrlQuery &query)
         r = Reply();
         r.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QByteArray data = reply->readAll();
+        r.decodeFailed = r.status == 200 && reply->error() == QNetworkReply::UnknownContentError;
         QJsonParseError parseError;
         r.json = QJsonDocument::fromJson(data, &parseError);
         if (r.status == 0)
@@ -252,14 +255,28 @@ Api::Reply Api::get(const QString &path, const QUrlQuery &query)
     return r;
 }
 
+Api::Reply Api::getPage(const QString &path, int offset, int &limit, QUrlQuery query)
+{
+    query.addQueryItem(QStringLiteral("offset"), QString::number(offset));
+    for (;;) {
+        query.addQueryItem(QStringLiteral("limit"), QString::number(limit));
+        const Reply r = get(path, query);
+        if (!r.decodeFailed || limit == 1)
+            return r;
+        // Qt может отклонить большой, сильно сжатый ответ. Берём ту же страницу меньшими порциями.
+        limit = qMax(1, limit / 4);
+        if (m_log)
+            m_log(QStringLiteral("Повторяю запрос со смещения %1 меньшей порцией: до %2 строк.").arg(offset).arg(limit));
+        query.removeAllQueryItems(QStringLiteral("limit"));
+    }
+}
+
 bool Api::stores(QList<Store> *out, QString *error)
 {
     out->clear();
-    for (int page = 0, offset = 0; page < kMaxPages; ++page) {
-        QUrlQuery q;
-        q.addQueryItem(QStringLiteral("limit"), QString::number(kPageSize));
-        q.addQueryItem(QStringLiteral("offset"), QString::number(offset));
-        const Reply r = get(QStringLiteral("/entity/store"), q);
+    int limit = kPageSize;
+    for (int offset = 0; offset < kMaxPositions;) {
+        const Reply r = getPage(QStringLiteral("/entity/store"), offset, limit, {});
         if (!r.error.isEmpty()) {
             if (error)
                 *error = r.error;
@@ -288,13 +305,12 @@ bool Api::stockReport(QList<Position> *out, QString *error)
     // stockMode=all - все товары, в том числе с нулевым остатком: товар, которого в отчёте нет, МойСклад «не знает», а товар с нулём
     // должен обнулиться в программе. Если МойСклад такой фильтр не принимает, отчёт запрашивается как есть.
     bool withMode = true;
-    for (int page = 0, offset = 0; page < kMaxPages; ++page) {
+    int limit = kStockPageSize;
+    for (int page = 0, offset = 0; ; ++page) {
         QUrlQuery q;
-        q.addQueryItem(QStringLiteral("limit"), QString::number(kPageSize));
-        q.addQueryItem(QStringLiteral("offset"), QString::number(offset));
         if (withMode)
             q.addQueryItem(QStringLiteral("filter"), QStringLiteral("stockMode=all"));
-        Reply r = get(QStringLiteral("/report/stock/bystore"), q);
+        const Reply r = getPage(QStringLiteral("/report/stock/bystore"), offset, limit, q);
         if (r.status == 400 && withMode && page == 0) {
             if (m_log)
                 m_log(QStringLiteral("МойСклад не принял фильтр stockMode=all, запрашиваю отчёт без него"));
@@ -336,11 +352,11 @@ bool Api::stockReport(QList<Position> *out, QString *error)
             out->append(p);
         }
         offset += int(rows.size());
-        if (size >= 0 ? offset >= size : rows.size() < kPageSize)
+        if (size >= 0 ? offset >= size : rows.size() < limit)
             break;
-        if (page + 1 == kMaxPages) {
+        if (offset >= kMaxPositions) {
             if (error)
-                *error = QStringLiteral("Отчёт «Остатки» неполный: достигнут предел страниц, получено строк: %1.").arg(offset);
+                *error = QStringLiteral("Отчёт «Остатки» неполный: достигнут предел в %1 строк.").arg(kMaxPositions);
             return false;
         }
     }
@@ -377,11 +393,9 @@ bool Api::fillFromAssortment(QList<Position> *positions, QString *error)
         return false;
     }
     int filled = 0;
-    for (int page = 0, offset = 0; page < kMaxPages; ++page) {
-        QUrlQuery q;
-        q.addQueryItem(QStringLiteral("limit"), QString::number(kPageSize));
-        q.addQueryItem(QStringLiteral("offset"), QString::number(offset));
-        const Reply r = get(QStringLiteral("/entity/assortment"), q);
+    int limit = kPageSize;
+    for (int offset = 0; offset < kMaxPositions;) {
+        const Reply r = getPage(QStringLiteral("/entity/assortment"), offset, limit, {});
         if (!r.error.isEmpty()) {
             if (error)
                 *error = r.error;

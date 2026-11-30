@@ -76,7 +76,7 @@ public:
     static QString baseUrl();
 
     bool stores(QList<Store> *out, QString *error);
-    // Весь отчёт «Остатки по складам» (страницами по 1000 товаров).
+    // Весь отчёт «Остатки по складам» (до 100 товаров на страницу).
     // Если строки отчёта пришли без названий (так отвечает часть аккаунтов), название, код и артикул берутся из ассортимента
     // (GET /entity/assortment) по номеру товара.
     bool stockReport(QList<Position> *out, QString *error);
@@ -89,6 +89,7 @@ public:
 private:
     struct Reply;
     Reply get(const QString &path, const QUrlQuery &query);
+    Reply getPage(const QString &path, int offset, int &limit, QUrlQuery query);
     QByteArray authHeader() const;
 
     bool fillFromAssortment(QList<Position> *positions, QString *error);
