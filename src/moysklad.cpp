@@ -49,7 +49,7 @@ QString idFromHref(const QString &href)
     return path.section(QLatin1Char('/'), -1);
 }
 
-QString errorText(int status, const QJsonDocument &json, const QByteArray &data)
+QString errorText(int status, const QJsonDocument &json)
 {
     QStringList parts;
     parts << QStringLiteral("HTTP %1").arg(status);
@@ -79,8 +79,6 @@ QString errorText(int status, const QJsonDocument &json, const QByteArray &data)
     }
     if (!details.isEmpty())
         parts << details.join(QStringLiteral("; "));
-    else if (json.isNull() && !data.isEmpty())
-        parts << QString::fromUtf8(data.left(200));
     return parts.join(QStringLiteral(" - "));
 }
 
@@ -219,11 +217,24 @@ Api::Reply Api::get(const QString &path, const QUrlQuery &query)
         r = Reply();
         r.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QByteArray data = reply->readAll();
-        r.json = QJsonDocument::fromJson(data);
+        QJsonParseError parseError;
+        r.json = QJsonDocument::fromJson(data, &parseError);
         if (r.status == 0)
-            r.error = QStringLiteral("нет связи с сервисом МойСклад: %1").arg(reply->errorString());
+            r.error = QStringLiteral("не получен код HTTP от МойСклад: %1").arg(reply->errorString());
         else if (r.status >= 400)
-            r.error = errorText(r.status, r.json, data);
+            r.error = errorText(r.status, r.json);
+        else if (reply->error() != QNetworkReply::NoError)
+            r.error = QStringLiteral("HTTP %1, не удалось дочитать ответ (%2 байт): %3")
+                          .arg(r.status).arg(data.size()).arg(reply->errorString());
+        else if (r.status != 200)
+            r.error = QStringLiteral("HTTP %1, ожидался полный ответ HTTP 200.").arg(r.status);
+        else if (data.isEmpty())
+            r.error = QStringLiteral("HTTP 200, тело ответа пустое, число строк неизвестно.");
+        else if (parseError.error != QJsonParseError::NoError)
+            r.error = QStringLiteral("HTTP 200, не удалось прочитать JSON (байт %1 из %2): %3")
+                          .arg(parseError.offset).arg(data.size()).arg(parseError.errorString());
+        else if (!r.json.object().value(QStringLiteral("rows")).isArray())
+            r.error = QStringLiteral("HTTP 200, JSON прочитан, но в ответе нет массива rows с записями.");
         reply->deleteLater();
 
         if (r.status == 429 && attempt + 1 < kRetries) {
@@ -297,6 +308,16 @@ bool Api::stockReport(QList<Position> *out, QString *error)
             return false;
         }
         const QJsonArray rows = r.json.object().value(QStringLiteral("rows")).toArray();
+        const int size = r.json.object().value(QStringLiteral("meta")).toObject().value(QStringLiteral("size")).toInt(-1);
+        if (m_log)
+            m_log(QStringLiteral("Остатки по складам, страница %1: HTTP %2, JSON прочитан, строк: %3, всего получено: %4.")
+                      .arg(page + 1).arg(r.status).arg(rows.size()).arg(offset + rows.size()));
+        if (rows.isEmpty() && offset < size) {
+            if (error)
+                *error = QStringLiteral("Отчёт «Остатки» неполный: получено строк %1 из %2, а страница %3 пуста.")
+                             .arg(offset).arg(size).arg(page + 1);
+            return false;
+        }
         for (const QJsonValue &v : rows) {
             const QJsonObject o = v.toObject();
             if (out->isEmpty() && m_rowKeys.isEmpty())
@@ -315,9 +336,13 @@ bool Api::stockReport(QList<Position> *out, QString *error)
             out->append(p);
         }
         offset += int(rows.size());
-        const int size = r.json.object().value(QStringLiteral("meta")).toObject().value(QStringLiteral("size")).toInt();
-        if (rows.isEmpty() || offset >= size)
+        if (size >= 0 ? offset >= size : rows.size() < kPageSize)
             break;
+        if (page + 1 == kMaxPages) {
+            if (error)
+                *error = QStringLiteral("Отчёт «Остатки» неполный: достигнут предел страниц, получено строк: %1.").arg(offset);
+            return false;
+        }
     }
     // Часть аккаунтов отдаёт строки отчёта без названия, кода и артикула (только ссылка на товар): берём их из ассортимента.
     int named = 0;
